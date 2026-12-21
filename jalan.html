@@ -1,0 +1,168 @@
+<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><title>A-Trace • Uji jalan GPS</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#dfe9e1;color:#153c34;font:16px/1.4 system-ui,sans-serif}main{max-width:500px;margin:auto;background:#f6f7f1;min-height:100dvh}header,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:8px}header{padding:15px 18px;color:#d6ee92;background:#103e36;letter-spacing:1px;font-size:13px}a{color:inherit}header a{color:white;letter-spacing:0}section{padding:14px 17px}h1,h2{font-size:21px;margin:0}small,#hint,p{font-size:14px}p{margin:8px 0;color:#4b675f}button{font:600 15px system-ui;color:#103e36;background:#deece2;border:0;border-radius:14px;min-height:48px;padding:10px;cursor:pointer}button:disabled{opacity:.5}nav button{flex:1}.main{color:white;background:#103e36}.stop{color:white;background:#b64432}#state{border-radius:20px;background:#d6ee92;font-weight:bold;padding:6px 10px;font-size:13px}#map{height:clamp(195px,34dvh,370px);overflow:hidden;position:relative;background-color:#e4eddf;background-image:linear-gradient(#cdddcf 1px,transparent 1px),linear-gradient(90deg,#cdddcf 1px,transparent 1px);background-size:32px 32px}canvas,#tiles{position:absolute;inset:0;width:100%;height:100%}#tiles img{position:absolute;width:256px;height:256px}#credit,#north{position:absolute;background:#ffffffea;padding:4px 8px;font-size:12px;bottom:0;right:0}#north{top:9px;bottom:auto;left:10px;right:auto;border-radius:8px}#hint{padding:10px 12px;border-left:3px solid #146b54;margin:12px 0;background:#e4eee4}#hint.warn{background:#ffedda;border-color:#ba6025}#stats{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;background:white;border-radius:15px;padding:12px 8px;text-align:center}#stats b{font-size:17px;display:block}#stats small{font-size:12px}#history button{display:block;text-align:left;width:100%;margin:6px 0}details{padding:10px 0;font-size:14px}summary{cursor:pointer}#mode{font-size:13px}#error{color:#932c1c}#extra{margin-top:9px}#extra:empty{display:none}#meta{font-variant-numeric:tabular-nums}#mapBar{padding:8px 16px 0}#mapBar button{font-size:14px;min-height:42px}
+</style>
+<main><header><b>A-TRACE  /  GPS</b><a href="./">Beranda demo</a></header>
+<section><div class="line"><h1>Uji jalan keliling</h1><span id="state"></span></div><p id="meta"></p></section>
+<div id="map"><div id="tiles"></div><canvas id="track"></canvas><span id="north">↑ Utara</span><span id="credit">Denah relatif</span></div>
+<div id="mapBar" class="line"><button id="mode" onclick="toggleBase()">Peta jalan</button><small id="scale"></small><button id="sat" onclick="satellite()">Satelit ↗</button></div>
+<section><div id="stats"></div><div id="hint" role="status"></div><div id="error" role="alert"></div>
+<nav id="actions"></nav><nav id="extra"></nav>
+<details><summary>Panduan jalan dan privasi</summary><p>Di luar rumah, pilih titik awal yang mudah dikenali. Tunggu akurasi membaik, tekan Mulai lalu jalan perlahan. Kembali ke titik hijau. Berhenti sebelum melihat layar. Biarkan tab ini aktif dan layar menyala. Rekaman dijeda jika tab tersembunyi. Setelah proses mati, buka lagi draf terakhir.</p><p>Biru menunjukkan posisi HP dan lingkaran perkiraan akurasi. Garis hijau mengikuti titik yang diterima. Pantulan sinyal di dekat dinding bisa menggeser jejak. Luas hanya perkiraan, terutama untuk rumah kecil. Gunakan jalur yang aman.</p><p>Data GPS hanya disimpan di browser ini. Jangan gunakan mode privat bila ingin membuka kembali. Menghapus data situs akan menghapus hasil. Peta jalan meminta gambar area dari OpenStreetMap. Satelit membuka titik di Google Maps. Tidak ada unggahan jejak.</p></details>
+<h2>Riwayat di HP ini</h2><div id="history"></div></section></main>
+<script>
+'use strict'
+const $=id=>document.getElementById(id), key='atrace-walk-1', R=6371008.8, D=Math.PI/180
+let db={draft:null,history:[]},storageOK=true
+try{db=JSON.parse(localStorage.getItem(key))||db}catch{storageOK=false}
+let draft=db.draft, phase=draft?'paused':'idle', fix=null,watch=null,seq=0,msg='',selected=null,base=false,gapCheck=true,lock=null
+const fmt=x=>x.toLocaleString('id-ID',{maximumFractionDigits:1}), time=t=>new Date(t).toLocaleString('id-ID'), last=a=>a[a.length-1]
+function persist(){try{if(!storageOK)throw Error();localStorage.setItem(key,JSON.stringify(db));$('error').textContent='';return true}catch{$('error').textContent='Penyimpanan gagal. Periksa ruang dan izin browser. Jangan tutup halaman.';return false}}
+function dist(a,b){return 2*R*Math.asin(Math.min(1,Math.hypot(Math.sin((a.y-b.y)*D/2),Math.sqrt(Math.cos(a.y*D)*Math.cos(b.y*D))*Math.sin((a.x-b.x)*D/2))))}
+function lengthOf(a){return a.reduce((s,p,i)=>i?s+dist(a[i-1],p):0,0)}
+function area(a){return Math.abs(a.reduce((s,p,i)=>i?s+(p.x-a[i-1].x)*D*(Math.sin(p.y*D)+Math.sin(a[i-1].y*D)):0,0))*R*R/2}
+function cross(a,b,c){return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)}
+function hit(a,b,c,d){return Math.max(a.x,b.x)>=Math.min(c.x,d.x)&&Math.max(c.x,d.x)>=Math.min(a.x,b.x)&&Math.max(a.y,b.y)>=Math.min(c.y,d.y)&&Math.max(c.y,d.y)>=Math.min(a.y,b.y)&&cross(a,b,c)*cross(a,b,d)<=0&&cross(c,d,a)*cross(c,d,b)<=0}
+function validate(a){
+ if(a.length<3)return 'Belum cukup titik. Lanjutkan berjalan.'
+ if(dist(a[0],last(a))>8)return 'Belum tertutup. Kembali hingga ≤ 8 m dari titik awal.'
+ const r=a.slice();if(dist(r[0],last(r))>0)r.push(r[0])
+ const n=r.length-1
+ for(let i=0;i<n;i++){
+  let p=r[i],q=r[i+1],v=r[(i+2)%n]
+  if(cross(p,q,v)===0&&(p.x-q.x)*(v.x-q.x)+(p.y-q.y)*(v.y-q.y)>0)return 'Garis bertumpuk. Ulangi pengukuran.'
+  for(let j=i+2;j<n;j++)if(!(i===0&&j===n-1)&&hit(p,q,r[j],r[j+1]))return 'Jejak menyilang. Cek sinyal dan ulangi pengukuran.'
+ }
+ if(area(r)<1)return 'Luas terlalu kecil. Ulangi dengan rute lebih lebar.'
+ return r
+}
+function fresh(){return fix&&Date.now()-fix.t<15000&&fix.a>0&&fix.a<=12}
+async function stay(){try{const w=await navigator.wakeLock.request('screen');if(phase==='active')lock=w;else w.release()}catch{}}
+function stop(){seq++;if(watch!==null)navigator.geolocation.clearWatch(watch);watch=null;lock?.release();lock=null;fix=null}
+function enable(){
+ if(!navigator.geolocation){msg='Lokasi tidak tersedia. Gunakan Safari atau Chrome melalui HTTPS.';update();return}
+ stop();const id=seq;phase=draft?'paused':'ready';msg='Menunggu posisi HP…';update()
+ watch=navigator.geolocation.watchPosition(p=>{
+  if(id!==seq||document.hidden)return
+  const c=p.coords;fix={x:c.longitude,y:c.latitude,t:p.timestamp,a:c.accuracy}
+  if(phase==='active')accept(fix)
+  else if(!msg.startsWith('Celah'))msg=''
+  update()
+ },err=>{
+  if(id!==seq)return
+  fix=null
+  if(phase==='active')pause()
+  msg=err.code===1?'Izin ditolak. Izinkan lokasi presisi di pengaturan browser lalu coba lagi.':'Sinyal lokasi hilang. Coba lagi di tempat terbuka.'
+  stop();phase=draft?'paused':'idle';update()
+ },{enableHighAccuracy:true,maximumAge:0,timeout:25000})
+}
+function accept(p){
+ const a=draft.line,b=last(a)
+ if(last(draft.raw)?.t===p.t&&!gapCheck)return
+ draft.raw.push(p)
+ if(!fresh()){msg='Akurasi buruk. Titik mentah disimpan, jejak menunggu sinyal ≤ 12 m.'}
+ else if(b&&dist(b,p)>(gapCheck||p.t-b.t>20000?8:20)){
+  pause();msg='Celah '+fmt(dist(b,p))+' m. Kembali ke ujung jejak sebelum lanjut.';return
+ }else{
+  gapCheck=false;msg=''
+  if(!b||dist(b,p)>=2)a.push(p)
+ }
+ if(!persist()){phase='paused';stop()}
+}
+function start(){
+ if(!fresh())return
+ if(!draft)draft=db.draft={start:Date.now(),raw:[],line:[]}
+ phase='active';gapCheck=true;accept(fix);if(phase==='active')stay();update()
+}
+function pause(){phase='paused';gapCheck=true;lock?.release();lock=null;msg='Dijeda. Kembali ke ujung jejak sebelum lanjut.';persist();update()}
+function finish(){
+ if(phase==='active')pause()
+ const r=validate(draft.line)
+ if(typeof r==='string'){msg=r;update();return}
+ stop();selected={...draft,ring:r,end:Date.now(),geo:{type:'Polygon',coordinates:[r.map(p=>[p.x,p.y])]}};phase='review';msg='Sambungan ke awal '+fmt(dist(draft.line[0],last(draft.line)))+' m. Periksa bentuk sebelum simpan.';update()
+}
+function save(){
+ db.history.unshift(selected);db.draft=null
+ if(!persist()){db.history.shift();db.draft=draft;return}
+ draft=null;phase='saved';msg='Tersimpan di browser ini. Batas resmi belum diperiksa.';update()
+}
+function resetView(){stop();selected=null;phase=draft?'paused':'idle';msg='';base=false;update()}
+function removeDraft(){if(confirm('Hapus draf jalan ini?')){db.draft=null;if(persist()){draft=null;resetView()}else db.draft=draft}}
+function openWalk(i){if(phase==='active')pause();stop();selected=db.history[i];phase='saved';msg=time(selected.end);base=false;update()}
+function removeWalk(){if(confirm('Hapus hasil ini dari browser?')){const i=db.history.indexOf(selected);db.history.splice(i,1);if(persist())resetView();else db.history.splice(i,0,selected)}}
+function suspend(){if(phase==='active')pause();if(watch!==null){stop();phase=draft?'paused':'idle';msg='Lokasi berhenti saat layar ditinggalkan. Aktifkan kembali.';update()}}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)suspend()})
+window.addEventListener('pagehide',suspend)
+function current(){return selected?.ring||draft?.line||[]}
+function here(){return fix||last(current())}
+function satellite(){
+ const p=here();if(!p||!confirm('Buka titik ini di Google Maps? Koordinat titik dikirim ke Google. Rekaman aktif akan dijeda.'))return
+ suspend();window.open('https://www.google.com/maps/@?api=1&map_action=map&basemap=satellite&zoom=19&center='+p.y+'%2C'+p.x,'_blank','noopener,noreferrer')
+}
+function toggleBase(){if(!base&&!confirm('Tampilkan peta jalan? OpenStreetMap akan menerima permintaan gambar untuk area ini.'))return;base=!base;draw()}
+function draw(){
+ const canvas=$('track'),w=canvas.clientWidth,h=canvas.clientHeight,c=canvas.getContext('2d'),a=current(),p=here()
+ canvas.width=w*2;canvas.height=h*2;c.scale(2,2)
+ $('sat').disabled=!p;$('mode').textContent=base?'Denah relatif':'Peta jalan';$('scale').textContent=''
+ const tiles=$('tiles')
+ if(!base||!p){tiles.replaceChildren();$('credit').textContent='Denah relatif'}
+ if(!p){c.fillStyle='#325448';c.font='15px system-ui';c.textAlign='center';c.fillText('Aktifkan lokasi untuk melihat posisi',w/2,h/2);return}
+ const project=q=>[(180+q.x)/360,(1-Math.asinh(Math.tan(q.y*D))/Math.PI)/2]
+ let [l,t]=project(p),r=l,b=t
+ for(const q of a){let [x,y]=project(q);l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y)}
+ const z=Math.min(19,Math.max(2,Math.floor(Math.log2(Math.min((w-70)/(r-l),(h-62)/(b-t))/256)))),size=256*2**z
+ const left=Math.round((l+r)/2*size-w/2),top=Math.round((b+t)/2*size-h/2),mpp=2*Math.PI*R*Math.cos(p.y*D)/size
+ const xy=q=>{let [x,y]=project(q);return [x*size-left,y*size-top]}
+ $('scale').textContent='Lebar '+fmt(w*mpp)+' m'
+ if(base){
+  const used=new Set()
+  for(let i=Math.floor(left/256);i<Math.ceil((left+w)/256);i++)for(let j=Math.floor(top/256);j<Math.ceil((top+h)/256);j++){
+   const id='tile-'+z+'-'+i+'-'+j;used.add(id);let img=$(id)
+   if(!img){img=new Image();img.alt='';img.id=id;img.src='https://tile.openstreetmap.org/'+z+'/'+i+'/'+j+'.png';img.onerror=()=>{img.dataset.error='1'};tiles.append(img)}
+   img.style.left=(256*i-left)+'px';img.style.top=(256*j-top)+'px'
+  }
+  for(const img of [...tiles.children])if(!used.has(img.id))img.remove()
+  $('credit').innerHTML=(tiles.querySelector('[data-error]')?'Peta tidak lengkap · ':'')+'<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a>'
+ }
+ function dot(q,r,color){c.beginPath();c.arc(...xy(q),r,0,2*Math.PI);c.fillStyle=color;c.fill();c.lineWidth=2;c.strokeStyle='white';c.stroke()}
+ if(fix)dot(fix,Math.min(500,fix.a/mpp),'#1979e32b')
+ if(a.length){
+  c.beginPath();c.moveTo(...xy(a[0]));for(const q of a)c.lineTo(...xy(q))
+  if(selected){c.fillStyle='#13865138';c.fill()}
+  c.lineJoin='round';c.strokeStyle='white';c.lineWidth=7;c.stroke();c.strokeStyle='#106449';c.lineWidth=4;c.stroke()
+  dot(last(a),5,'#b54a28');dot(a[0],8,'#157344')
+ }
+ if(fix)dot(fix,6,'#165fc3')
+}
+const button=(text,fn,style='',off=false)=>'<button class="'+style+'" onclick="'+fn+'" '+(off?'disabled':'')+'>'+text+'</button>'
+function update(){
+ const a=current(),ready=fresh(),moving=phase==='active',history=phase==='saved'
+ $('state').textContent=({idle:'Belum aktif',ready:'Lokasi aktif',active:'Merekam',paused:'Dijeda',review:'Tinjau',saved:'Tersimpan'})[phase]
+ $('meta').textContent=selected?time(selected.end):fix?'Akurasi ±'+fmt(fix.a)+' m  ·  '+Math.max(0,Math.floor((Date.now()-fix.t)/1000))+' dtk lalu':'Lokasi perangkat • hanya saat tab aktif'
+ const metric=(s,v)=>'<div><b>'+v+'</b><small>'+s+'</small></div>'
+ $('stats').innerHTML=metric(selected?'Keliling':'Jarak',fmt(lengthOf(a))+' m')+metric(selected?'Luas':'Ke awal',selected?fmt(area(a))+' m²':a.length?fmt(dist(a[0],fix||last(a)))+' m':'—')+metric('Titik',selected?selected.line.length:a.length)
+ let stale=fix&&!ready
+ $('hint').textContent=stale?(Date.now()-fix.t>=15000?'Posisi belum diperbarui. Tunggu GPS.':'Akurasi masih di atas 12 m. Tunggu di tempat terbuka.'):msg||(moving?'Ikuti batas dan kembali ke titik hijau. Jaga layar tetap aktif.':draft?'Draf tersedia. Aktifkan posisi di ujung jejak untuk lanjut.':ready?'Siap. Tekan Mulai di titik awal lalu jalan mengelilingi rumah.':'Di luar rumah, aktifkan lokasi presisi. Tunggu titik biru sebelum mulai.')
+ $('hint').className=stale||/Celah|ditolak|menyilang|hilang|tertutup/.test(msg)?'warn':''
+ let buttons='',extra=''
+ if(selected){
+  buttons=history?button(draft?'Kembali ke draf':'Jalan lagi','resetView()','main'):button('Kembali','resetView()')+button('Simpan hasil','save()','main')
+  if(history)extra=button('Hapus hasil ini','removeWalk()')
+ }else{
+  if(moving)buttons=button('Jeda','pause()')+button('Selesai','finish()','stop')
+  else{
+   buttons=watch===null?button('Aktifkan lokasi','enable()','main'):button(draft?'Lanjut':'Mulai','start()','main',!ready)
+   if(draft)buttons+=button('Selesai','finish()')
+   if(draft)extra=button('Hapus draf','removeDraft()')
+   if(watch!==null)extra+=button('Matikan lokasi','resetView()')
+  }
+ }
+ for(const [id,html] of [['actions',buttons],['extra',extra],['history',db.history.map((v,i)=>button(time(v.end)+' · '+fmt(area(v.ring))+' m²','openWalk('+i+')')).join('')||'<p>Belum ada hasil.</p>']]){
+  if($(id).dataset.view!==html){$(id).innerHTML=html;$(id).dataset.view=html}
+ }
+ draw()
+}
+window.addEventListener('resize',draw)
+setInterval(()=>{if(watch!==null&&!document.hidden)update()},1000)
+update()
+</script></html>
